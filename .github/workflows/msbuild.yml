@@ -23,14 +23,19 @@ jobs:
             @{ Path = "thirdparty/simpleini"; Url = "https://github.com/brofield/simpleini.git" },
             @{ Path = "thirdparty/GTAVMenuBase"; Url = "https://github.com/E66666666/GTAVMenuBase.git" },
             @{ Path = "thirdparty/GTAVDashHook"; Url = "https://github.com/E66666666/GTAVDashHook.git" },
-            @{ Path = "thirdparty/yaml-cpp"; Url = "https://github.com/jbeder/yaml-cpp.git" },
-            @{ Path = "thirdparty/fmt"; Url = "https://github.com/fmtlib/fmt.git" }
+            @{ Path = "thirdparty/yaml-cpp"; Url = "https://github.com/jbeder/yaml-cpp.git" }
           )
           foreach ($dep in $deps) {
             if (!(Test-Path (Join-Path $dep.Path ".git"))) {
               git clone --depth 1 $dep.Url $dep.Path
               if ($LASTEXITCODE -ne 0) { throw "Failed to download $($dep.Path)" }
             }
+          }
+          if (!(Test-Path "thirdparty/fmt/.git")) {
+            git clone https://github.com/fmtlib/fmt.git thirdparty/fmt
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/fmt" }
+            git -C thirdparty/fmt checkout 9.1.0
+            if ($LASTEXITCODE -ne 0) { throw "Failed to checkout fmt 9.1.0" }
           }
 
       - name: Set up MSBuild
