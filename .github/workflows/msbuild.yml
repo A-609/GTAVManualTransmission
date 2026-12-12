@@ -41,7 +41,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/yaml-cpp" }
           }
           if (!(Test-Path "thirdparty/fmt/.git")) {
-            git clone --depth 1 https://github.com/fmtlib/fmt.git thirdparty/fmt
+            git clone --depth 1 --branch 9.1.0 https://github.com/fmtlib/fmt.git thirdparty/fmt
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/fmt" }
           }
 
@@ -60,7 +60,7 @@ jobs:
       - name: Build Release x64
         shell: pwsh
         run: |
-          msbuild .\Gears.sln /m /p:Configuration=Release /p:Platform=x64 /p:PostBuildEventUseInBuild=false
+          msbuild .\Gears.sln /m /p:Configuration=Release /p:Platform=x64 /p:PostBuildEventUseInBuild=false /p:AdditionalOptions="/utf-8"
           if (!(Test-Path .\Gears\bin\Gears.asi)) {
             throw "Build finished but Gears\bin\Gears.asi was not produced."
           }
