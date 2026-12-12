@@ -31,10 +31,10 @@ jobs:
             }
           }
           if (!(Test-Path "thirdparty/GTAVMenuBase/.git")) {
-            git clone --depth 1 --branch 1.6.0 https://github.com/E66666666/GTAVMenuBase.git thirdparty/GTAVMenuBase
+            git clone https://github.com/E66666666/GTAVMenuBase.git thirdparty/GTAVMenuBase
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/GTAVMenuBase" }
+            git -C thirdparty/GTAVMenuBase checkout 1.6.0
           }
-          if (!(Test-Path "thirdparty/GTAVDashHook/.git")) {
             git clone --depth 1 https://github.com/E66666666/GTAVDashHook.git thirdparty/GTAVDashHook
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/GTAVDashHook" }
           }
