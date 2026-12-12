@@ -20,10 +20,7 @@ jobs:
         run: |
           $deps = @(
             @{ Path = "thirdparty/MiniPID"; Url = "https://github.com/tekdemo/MiniPID.git" },
-            @{ Path = "thirdparty/simpleini"; Url = "https://github.com/brofield/simpleini.git" },
-            @{ Path = "thirdparty/GTAVMenuBase"; Url = "https://github.com/E66666666/GTAVMenuBase.git" },
-            @{ Path = "thirdparty/GTAVDashHook"; Url = "https://github.com/E66666666/GTAVDashHook.git" },
-            @{ Path = "thirdparty/yaml-cpp"; Url = "https://github.com/jbeder/yaml-cpp.git" }
+            @{ Path = "thirdparty/simpleini"; Url = "https://github.com/brofield/simpleini.git" }
           )
           foreach ($dep in $deps) {
             if (!(Test-Path (Join-Path $dep.Path ".git"))) {
@@ -31,11 +28,24 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "Failed to download $($dep.Path)" }
             }
           }
+          if (!(Test-Path "thirdparty/GTAVMenuBase/.git")) {
+            git clone https://github.com/E66666666/GTAVMenuBase.git thirdparty/GTAVMenuBase
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/GTAVMenuBase" }
+            git -C thirdparty/GTAVMenuBase checkout 1.6.0
+          }
+          if (!(Test-Path "thirdparty/GTAVDashHook/.git")) {
+            git clone https://github.com/E66666666/GTAVDashHook.git thirdparty/GTAVDashHook
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/GTAVDashHook" }
+          }
+          if (!(Test-Path "thirdparty/yaml-cpp/.git")) {
+            git clone https://github.com/jbeder/yaml-cpp.git thirdparty/yaml-cpp
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/yaml-cpp" }
+            git -C thirdparty/yaml-cpp checkout 0.7.0
+          }
           if (!(Test-Path "thirdparty/fmt/.git")) {
             git clone https://github.com/fmtlib/fmt.git thirdparty/fmt
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/fmt" }
             git -C thirdparty/fmt checkout 9.1.0
-            if ($LASTEXITCODE -ne 0) { throw "Failed to checkout fmt 9.1.0" }
           }
 
       - name: Set up MSBuild
