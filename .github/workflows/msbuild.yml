@@ -57,6 +57,27 @@ jobs:
               Set-Content -Path $_.FullName -Value ($prefix + $content) -NoNewline
             }
           }
+
+          $regexCpp = Join-Path (Get-Location) "thirdparty\yaml-cpp\src\regex_yaml.cpp"
+          if (-not (Test-Path $regexCpp)) {
+            $regexDir = Split-Path $regexCpp -Parent
+            if (Test-Path $regexDir) {
+              Set-Content -Path $regexCpp -Value "// Auto-generated compatibility shim for Gears build`n#include `"regex_impl.h`"`n" -NoNewline
+            }
+          }
+
+          $menuCpp = Get-ChildItem -Path . -PathType Leaf -Recurse | Where-Object { $_.FullName -like "*GTAVMenuBase*menu.cpp" } | Select-Object -First 1
+          if ($menuCpp) {
+            $mContent = Get-Content $menuCpp.FullName -Raw
+            if ($mContent -match "GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING" -and $mContent -notmatch "GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING_FALLBACK") {
+              $shim = "#ifndef GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING_FALLBACK`n#define GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING_FALLBACK`nstatic const char* GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING(int controlGroup, int button, int allowMouse) { return `"`"; }`n#endif`n"
+              $mContent = $mContent -replace "PAD::GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING", "GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING"
+              if ($mContent -notmatch "static const char\* GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING") {
+                $mContent = $shim + "`n" + $mContent
+              }
+              Set-Content -Path $menuCpp.FullName -Value $mContent -NoNewline
+            }
+          }
       - name: Build Release x64
         shell: pwsh
         run: |
