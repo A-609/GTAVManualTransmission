@@ -29,23 +29,20 @@ jobs:
             }
           }
           if (!(Test-Path "thirdparty/GTAVMenuBase/.git")) {
-            git clone https://github.com/E66666666/GTAVMenuBase.git thirdparty/GTAVMenuBase
+            git clone --depth 1 https://github.com/E66666666/GTAVMenuBase.git thirdparty/GTAVMenuBase
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/GTAVMenuBase" }
-            git -C thirdparty/GTAVMenuBase checkout 1.6.0
           }
           if (!(Test-Path "thirdparty/GTAVDashHook/.git")) {
-            git clone https://github.com/E66666666/GTAVDashHook.git thirdparty/GTAVDashHook
+            git clone --depth 1 https://github.com/E66666666/GTAVDashHook.git thirdparty/GTAVDashHook
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/GTAVDashHook" }
           }
           if (!(Test-Path "thirdparty/yaml-cpp/.git")) {
-            git clone https://github.com/jbeder/yaml-cpp.git thirdparty/yaml-cpp
+            git clone --depth 1 https://github.com/jbeder/yaml-cpp.git thirdparty/yaml-cpp
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/yaml-cpp" }
-            git -C thirdparty/yaml-cpp checkout 0.7.0
           }
           if (!(Test-Path "thirdparty/fmt/.git")) {
-            git clone https://github.com/fmtlib/fmt.git thirdparty/fmt
+            git clone --depth 1 https://github.com/fmtlib/fmt.git thirdparty/fmt
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/fmt" }
-            git -C thirdparty/fmt checkout 9.1.0
           }
 
       - name: Set up MSBuild
