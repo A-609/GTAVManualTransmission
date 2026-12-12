@@ -17,7 +17,7 @@ jobs:
         with:
           submodules: recursive
 
-     - name: Download third-party source dependencies
+      - name: Download third-party source dependencies
         shell: pwsh
         run: |
           $deps = @(
