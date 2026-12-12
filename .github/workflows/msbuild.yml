@@ -53,21 +53,11 @@ jobs:
       - name: Fix thirdparty compatibility
         shell: pwsh
         run: |
-          Get-ChildItem -Path . -Filter "menu.cpp" -Recurse | ForEach-Object {
-            $lines = Get-Content $_.FullName
-            $filtered = $lines | Where-Object { $_ -notmatch "GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING|buttonSelect|buttonBack" }
-            Set-Content -Path $_.FullName -Value $filtered
-          }
           Get-ChildItem -Path . -Filter "node_data.cpp" -Recurse | ForEach-Object {
             $content = Get-Content $_.FullName -Raw
-            $content = $content -replace "m_amount\s*=", "static int m_amount ="
-            $content = $content -replace "YAML::detail::node::", ""
-            Set-Content -Path $_.FullName -Value $content -NoNewline
-          }
-          Get-ChildItem -Path . -Filter "yaml-cpp" -Directory -Recurse | ForEach-Object {
-            $regexCpp = Join-Path $_.FullName "src\regex_yaml.cpp"
-            if (!(Test-Path $regexCpp)) {
-              New-Item -ItemType File -Path $regexCpp -Force | Out-Null
+            $prefix = "#define YAML_CPP_API`n"
+            if (-not $content.StartsWith("#define YAML_CPP_API")) {
+              Set-Content -Path $_.FullName -Value ($prefix + $content) -NoNewline
             }
           }
       - name: Build Release x64
