@@ -17,7 +17,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Download third-party source dependencies
+     - name: Download third-party source dependencies
         shell: pwsh
         run: |
           $deps = @(
@@ -45,7 +45,6 @@ jobs:
           if (!(Test-Path "thirdparty/fmt/.git")) {
             git clone --depth 1 https://github.com/fmtlib/fmt.git thirdparty/fmt
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/fmt" }
-          }
           }
 
       - name: Set up MSBuild
