@@ -19,57 +19,41 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
 
-          function Ensure-Repo {
-            param(
-              [string]$Path,
-              [string]$Url,
-              [string]$Ref = $null
-            )
-            if (!(Test-Path (Join-Path $Path ".git"))) {
-              if ($Ref) {
-                git clone --depth 1 --branch $Ref $Url $Path
-              } else {
-                git clone --depth 1 $Url $Path
-              }
-            } else {
-              git -C $Path fetch --depth 1 origin
-              if ($Ref) {
-                git -C $Path checkout $Ref
-              }
+          $deps = @(
+            @{ Path = "thirdparty/MiniPID";      Url = "https://github.com/tekdemo/MiniPID.git";       Sha = "8e1759f184319c0d87309d122ff818978e328974" },
+            @{ Path = "thirdparty/simpleini";    Url = "https://github.com/brofield/simpleini.git";    Sha = "2af65fcc504f8242752755e836709762ef7ce062" },
+            @{ Path = "thirdparty/GTAVMenuBase"; Url = "https://github.com/E66666666/GTAVMenuBase.git"; Sha = "8bfde6b26256fa67e7c1682bd746f6f53757a4f9" },
+            @{ Path = "thirdparty/GTAVDashHook"; Url = "https://github.com/E66666666/GTAVDashHook.git"; Sha = "217b5d443b20bf29747290edf81910aec6eb5629" },
+            @{ Path = "thirdparty/yaml-cpp";     Url = "https://github.com/jbeder/yaml-cpp.git";       Sha = "a98b8af448b2140dd4aebca2c16fe6c25a82be23" },
+            @{ Path = "thirdparty/fmt";          Url = "https://github.com/fmtlib/fmt.git";            Sha = "9e8b86fd2d9806672cc73133d21780dd182bfd24" }
+          )
+
+          foreach ($dep in $deps) {
+            if (Test-Path $dep.Path) {
+              Remove-Item -Recurse -Force $dep.Path
             }
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to prepare $Path"
-            }
+            New-Item -ItemType Directory -Force $dep.Path | Out-Null
+            git -C $dep.Path init -q
+            if ($LASTEXITCODE -ne 0) { throw "git init failed for $($dep.Path)" }
+            git -C $dep.Path remote add origin $dep.Url
+            if ($LASTEXITCODE -ne 0) { throw "git remote add failed for $($dep.Path)" }
+            git -C $dep.Path fetch --depth 1 origin $dep.Sha
+            if ($LASTEXITCODE -ne 0) { throw "Failed to fetch $($dep.Path) at $($dep.Sha)" }
+            git -C $dep.Path checkout --detach --force FETCH_HEAD
+            if ($LASTEXITCODE -ne 0) { throw "Failed to checkout $($dep.Path)" }
           }
-
-          Ensure-Repo -Path "thirdparty/MiniPID"      -Url "https://github.com/tekdemo/MiniPID.git"
-          Ensure-Repo -Path "thirdparty/simpleini"    -Url "https://github.com/brofield/simpleini.git"
-          Ensure-Repo -Path "thirdparty/GTAVMenuBase" -Url "https://github.com/E66666666/GTAVMenuBase.git" -Ref "1.6.0"
-          Ensure-Repo -Path "thirdparty/GTAVDashHook" -Url "https://github.com/E66666666/GTAVDashHook.git"
-          Ensure-Repo -Path "thirdparty/yaml-cpp"     -Url "https://github.com/jbeder/yaml-cpp.git" -Ref "0.7.0"
-          Ensure-Repo -Path "thirdparty/fmt"          -Url "https://github.com/fmtlib/fmt.git" -Ref "9.1.0"
 
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
-
-      - name: Fix thirdparty compatibility
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          Get-ChildItem -Path . -Filter "node_data.cpp" -Recurse | ForEach-Object {
-            $content = Get-Content $_.FullName -Raw -Encoding UTF8
-            $prefix = "#define YAML_CPP_API`n"
-            if (-not $content.StartsWith("#define YAML_CPP_API")) {
-              Set-Content -Path $_.FullName -Value ($prefix + $content) -NoNewline -Encoding UTF8
-            }
-          }
 
       - name: Build Release x64
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           msbuild .\Gears.sln /m /p:Configuration=Release /p:Platform=x64 /p:PostBuildEventUseInBuild=false
+          if ($LASTEXITCODE -ne 0) { throw "msbuild failed with exit code $LASTEXITCODE" }
           if (!(Test-Path .\Gears\bin\Gears.asi)) {
             throw "Build finished but Gears\bin\Gears.asi was not produced."
           }
@@ -79,21 +63,12 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force .\release\ManualTransmission | Out-Null
-
           Copy-Item .\Gears\bin\Gears.asi .\release\Gears.asi -Force
-
-          if (Test-Path .\stage\ManualTransmission) {
-            Copy-Item .\stage\ManualTransmission\* .\release\ManualTransmission -Recurse -Force
-          } else {
-            Write-Warning "stage\ManualTransmission not found – package will not contain those files"
+          if (Test-Path .\Gears\bin\Gears.pdb) {
+            Copy-Item .\Gears\bin\Gears.pdb .\release\Gears.pdb -Force
           }
-
-          if (Test-Path .\README-BUILD-AR.md) {
-            Copy-Item .\README-BUILD-AR.md .\release\README-BUILD-AR.txt -Force
-          } else {
-            Write-Warning "README-BUILD-AR.md not found"
-          }
-
+          Copy-Item .\stage\ManualTransmission\* .\release\ManualTransmission -Recurse -Force
+          Copy-Item .\README-BUILD-AR.md .\release\README-BUILD-AR.txt -Force
           Compress-Archive -Path .\release\* -DestinationPath .\Gears-build.zip -Force
 
       - name: Upload Gears.asi package
