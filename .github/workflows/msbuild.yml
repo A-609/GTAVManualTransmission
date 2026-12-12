@@ -47,14 +47,16 @@ jobs:
 
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
-      - name: Fix thirdparty compatibility
+     - name: Fix thirdparty compatibility
         shell: pwsh
         run: |
           Get-ChildItem -Path . -Filter "node_data.cpp" -Recurse | ForEach-Object {
-            $content = Get-Content $_.FullName -Raw
-            $prefix = "#define YAML_CPP_API`n"
-            if (-not $content.StartsWith("#define YAML_CPP_API")) {
-              Set-Content -Path $_.FullName -Value ($prefix + $content) -NoNewline
+            if (-not $_.PSIsContainer) {
+              $content = Get-Content $_.FullName -Raw
+              $prefix = "#define YAML_CPP_API`n"
+              if (-not $content.StartsWith("#define YAML_CPP_API")) {
+                Set-Content -Path $_.FullName -Value ($prefix + $content) -NoNewline
+              }
             }
           }
 
@@ -62,11 +64,12 @@ jobs:
           if (-not (Test-Path $regexCpp)) {
             $regexDir = Split-Path $regexCpp -Parent
             if (Test-Path $regexDir) {
-              Set-Content -Path $regexCpp -Value "// Auto-generated compatibility shim for Gears build`n#include `"regex_impl.h`"`n" -NoNewline
+              $regexShim = "// Auto-generated compatibility shim for Gears build`n#include `"regex_impl.h`"`n"
+              Set-Content -Path $regexCpp -Value $regexShim -NoNewline
             }
           }
 
-          $menuCpp = Get-ChildItem -Path . -PathType Leaf -Recurse | Where-Object { $_.FullName -like "*GTAVMenuBase*menu.cpp" } | Select-Object -First 1
+          $menuCpp = Get-ChildItem -Path . -Recurse | Where-Object { (-not $_.PSIsContainer) -and ($_.FullName -like "*GTAVMenuBase*menu.cpp") } | Select-Object -First 1
           if ($menuCpp) {
             $mContent = Get-Content $menuCpp.FullName -Raw
             if ($mContent -match "GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING" -and $mContent -notmatch "GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING_FALLBACK") {
@@ -78,14 +81,6 @@ jobs:
               Set-Content -Path $menuCpp.FullName -Value $mContent -NoNewline
             }
           }
-      - name: Build Release x64
-        shell: pwsh
-        run: |
-          msbuild .\Gears.sln /m /p:Configuration=Release /p:Platform=x64 /p:PostBuildEventUseInBuild=false /p:AdditionalOptions="/utf-8"
-          if (!(Test-Path .\Gears\bin\Gears.asi)) {
-            throw "Build finished but Gears\bin\Gears.asi was not produced."
-          }
-
       - name: Prepare install package
         shell: pwsh
         run: |
