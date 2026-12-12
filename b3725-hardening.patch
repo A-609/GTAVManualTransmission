@@ -1,0 +1,1634 @@
+diff
+--- a/Gears/Memory/MemoryPatcher.cpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/Memory/MemoryPatcher.cpp	2026-12-12 19:25:57.068898666 +0000
+@@ -158,6 +158,16 @@
+     return success;
+ }
+ 
++bool TestGearbox() {
++    bool success = true;
++    success &= 0 != ShiftUpPatcher.Test();
++    success &= 0 != ShiftDownPatcher.Test();
++    success &= 0 != ClutchLowRPMPatcher.Test();
++    success &= 0 != ClutchRevLimPatcher.Test();
++    success &= 0 != ThrottleLiftPatcher.Test();
++    return success;
++}
++
+ bool ApplyGearboxPatches() {
+     if (gearboxAttempts > maxAttempts) {
+         return false;
+diff
+--- a/Gears/Memory/MemoryPatcher.hpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/Memory/MemoryPatcher.hpp	2026-12-12 19:25:57.068676762 +0000
+@@ -5,6 +5,9 @@
+ void SetPatterns(int version);
+ bool Test();
+ 
++// Only the patches the gearbox cannot work without (shift up/down, clutch, throttle lift).
++bool TestGearbox();
++
+ /*
+  * Patch clutch and gearbox behavior so they can be script-controlled
+  * Changes multiple things.
+diff
+--- a/Gears/Memory/NativeMemory.cpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/Memory/NativeMemory.cpp	2026-12-12 19:23:27.305843415 +0000
+@@ -4,24 +4,158 @@
+ #include <Windows.h>
+ #include <Psapi.h>
+ #include <sstream>
++#include <cstring>
++#include <string>
+ 
+ #include "inc/main.h"
+ 
+ namespace {
+-    template<typename Out>
+-    void split(const std::string& s, char delim, Out result) {
+-        std::stringstream ss;
+-        ss.str(s);
+-        std::string item;
+-        while (std::getline(ss, item, delim)) {
+-            *(result++) = item;
++    // A pattern split into bytes + wildcard flags. Shared by both FindPattern flavours.
++    struct ParsedPattern {
++        std::vector<uint8_t> bytes;
++        std::vector<uint8_t> wild;   // 1 = wildcard
++        size_t anchor = 0;           // index of first non-wildcard byte (used to skip quickly)
++        bool anchored = false;
++        bool valid = false;
++    };
++
++    void finalize(ParsedPattern& p) {
++        p.valid = !p.bytes.empty();
++        p.anchored = false;
++        for (size_t i = 0; i < p.bytes.size(); ++i) {
++            if (!p.wild[i]) {
++                p.anchor = i;
++                p.anchored = true;
++                break;
++            }
++        }
++        // A pattern made only of wildcards would match everywhere, treat as malformed.
++        if (!p.anchored) p.valid = false;
++    }
++
++    ParsedPattern parseMask(const char* pattern, const char* mask) {
++        ParsedPattern p;
++        if (!pattern || !mask) return p;
++        const size_t len = strlen(mask);
++        p.bytes.reserve(len);
++        p.wild.reserve(len);
++        for (size_t i = 0; i < len; ++i) {
++            p.bytes.push_back(static_cast<uint8_t>(pattern[i]));
++            p.wild.push_back(mask[i] == '?' ? 1 : 0);
++        }
++        finalize(p);
++        return p;
++    }
++
++    ParsedPattern parseIda(const char* pattStr) {
++        ParsedPattern p;
++        if (!pattStr) return p;
++        std::stringstream ss(pattStr);
++        std::string token;
++        while (ss >> token) {   // operator>> skips repeated whitespace, no empty tokens
++            if (token == "?" || token == "??") {
++                p.bytes.push_back(0);
++                p.wild.push_back(1);
++                continue;
++            }
++            if (token.size() > 2) return ParsedPattern{};
++            char* end = nullptr;
++            unsigned long v = std::strtoul(token.c_str(), &end, 16);
++            if (end == token.c_str() || *end != '\0') return ParsedPattern{};
++            p.bytes.push_back(static_cast<uint8_t>(v));
++            p.wild.push_back(0);
+         }
++        finalize(p);
++        return p;
++    }
++
++    bool isReadableProtect(DWORD protect) {
++        if (protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
++        const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
++                               PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++        return (protect & readable) != 0;
+     }
+ 
+-    std::vector<std::string> split(const std::string& s, char delim) {
+-        std::vector<std::string> elems;
+-        ::split(s, delim, std::back_inserter(elems));
+-        return elems;
++    // Plain forward search for one contiguous readable range.
++    // Reports every match through onMatch; stops when onMatch returns false.
++    template <typename F>
++    bool scanRange(const uint8_t* begin, const uint8_t* end, const ParsedPattern& p, F&& onMatch) {
++        const size_t n = p.bytes.size();
++        if (static_cast<size_t>(end - begin) < n) return true;
++
++        const uint8_t* last = end - n;
++        const uint8_t anchorByte = p.bytes[p.anchor];
++
++        for (const uint8_t* cur = begin; cur <= last; ++cur) {
++            // Quick reject through the first fixed byte.
++            if (cur[p.anchor] != anchorByte) continue;
++
++            size_t i = 0;
++            for (; i < n; ++i) {
++                if (!p.wild[i] && cur[i] != p.bytes[i]) break;
++            }
++            if (i == n) {
++                if (!onMatch(reinterpret_cast<uintptr_t>(cur))) return false;
++            }
++        }
++        return true;
++    }
++
++    // Walks the main module with VirtualQuery. Adjacent readable regions are merged so that a
++    // pattern spanning a region boundary can still be found. Unreadable pages are never touched.
++    template <typename F>
++    void scanModule(const ParsedPattern& p, F&& onMatch) {
++        if (!p.valid) return;
++
++        MODULEINFO modInfo{};
++        if (!GetModuleInformation(GetCurrentProcess(), GetModuleHandle(nullptr), &modInfo, sizeof(MODULEINFO)))
++            return;
++
++        const uintptr_t modBase = reinterpret_cast<uintptr_t>(modInfo.lpBaseOfDll);
++        const uintptr_t modEnd  = modBase + static_cast<uintptr_t>(modInfo.SizeOfImage);
++
++        uintptr_t cursor = modBase;
++        uintptr_t runStart = 0;
++        uintptr_t runEnd = 0;
++
++        auto flushRun = [&]() -> bool {
++            if (runEnd > runStart) {
++                bool cont = scanRange(reinterpret_cast<const uint8_t*>(runStart),
++                                      reinterpret_cast<const uint8_t*>(runEnd), p, onMatch);
++                runStart = runEnd = 0;
++                return cont;
++            }
++            return true;
++        };
++
++        while (cursor < modEnd) {
++            MEMORY_BASIC_INFORMATION mbi{};
++            if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi)) == 0)
++                break;
++
++            const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
++            uintptr_t regionEnd = regionStart + mbi.RegionSize;
++            if (regionEnd <= cursor) break; // no progress, avoid endless loop
++            if (regionEnd > modEnd) regionEnd = modEnd;
++
++            const bool ok = mbi.State == MEM_COMMIT && isReadableProtect(mbi.Protect);
++            if (ok) {
++                const uintptr_t from = regionStart < cursor ? cursor : regionStart;
++                if (runEnd == from && runEnd != 0) {
++                    runEnd = regionEnd;
++                }
++                else {
++                    if (!flushRun()) return;
++                    runStart = from;
++                    runEnd = regionEnd;
++                }
++            }
++            else {
++                if (!flushRun()) return;
++            }
++            cursor = regionEnd;
++        }
++        flushRun();
+     }
+ }
+ 
+@@ -32,7 +166,39 @@
+     uintptr_t(*GetAddressOfEntity)(int entity) = nullptr;
+     uintptr_t(*GetModelInfo)(unsigned int modelHash, int* index) = nullptr;
+ 
++    bool IsInitialized() {
++        return GetAddressOfEntity != nullptr;
++    }
++
++    bool IsReadable(uintptr_t ptr, size_t size) {
++        return IsReadable(reinterpret_cast<const void*>(ptr), size);
++    }
++
++    bool IsReadable(const void* ptr, size_t size) {
++        if (ptr == nullptr || size == 0) return false;
++
++        // Reject the obviously bogus range quickly (null page / non-canonical user addresses).
++        const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
++        if (start < 0x10000 || start > 0x00007FFFFFFEFFFFull) return false;
++        if (start + size < start) return false;
++
++        uintptr_t cur = start;
++        const uintptr_t end = start + size;
++        while (cur < end) {
++            MEMORY_BASIC_INFORMATION mbi{};
++            if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) return false;
++            if (mbi.State != MEM_COMMIT || !isReadableProtect(mbi.Protect)) return false;
++            const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
++            if (regionEnd <= cur) return false;
++            cur = regionEnd;
++        }
++        return true;
++    }
++
+     void init() {
++        GetAddressOfEntity = nullptr;
++        GetModelInfo = nullptr;
++
+         auto addr = FindPattern("\x83\xF9\xFF\x74\x31\x4C\x8B\x0D\x00\x00\x00\x00\x44\x8B\xC1\x49\x8B\x41\x08",
+                                                             "xxxxxxxx????xxxxxxx");
+         if (!addr) logger.Write(ERROR, "Couldn't find GetAddressOfEntity");
+@@ -62,89 +228,37 @@
+             if (!addr) {
+                 logger.Write(ERROR, "Couldn't find GetModelInfo (v58+)");
+             }
+-            addr = addr - 0x2C;
++            else {
++                // Only adjust when found; subtracting from 0 would give a bogus, non-null function pointer.
++                addr = addr - 0x2C;
++            }
+         }
+ 
+         GetModelInfo = reinterpret_cast<uintptr_t(*)(unsigned int modelHash, int* index)>(addr);
+     }
+ 
+     uintptr_t FindPattern(const char* pattern, const char* mask) {
+-        MODULEINFO modInfo = { nullptr };
+-        GetModuleInformation(GetCurrentProcess(), GetModuleHandle(nullptr), &modInfo, sizeof(MODULEINFO));
+-
+-        const char* start_offset = reinterpret_cast<const char *>(modInfo.lpBaseOfDll);
+-        const uintptr_t size = static_cast<uintptr_t>(modInfo.SizeOfImage);
+-
+-        intptr_t pos = 0;
+-        const uintptr_t searchLen = static_cast<uintptr_t>(strlen(mask) - 1);
+-
+-        for (const char* retAddress = start_offset; retAddress < start_offset + size; retAddress++) {
+-            if (*retAddress == pattern[pos] || mask[pos] == '?') {
+-                if (mask[pos + 1] == '\0')
+-                    return (reinterpret_cast<uintptr_t>(retAddress) - searchLen);
+-                pos++;
+-            }
+-            else {
+-                pos = 0;
+-            }
+-        }
+-        return 0;
++        const ParsedPattern p = parseMask(pattern, mask);
++        uintptr_t result = 0;
++        scanModule(p, [&](uintptr_t match) { result = match; return false; });
++        return result;
+     }
+ 
+     std::vector<uintptr_t> FindPatterns(const char* pattern, const char* mask) {
+-        std::vector <uintptr_t> addresses;
+-
+-        MODULEINFO modInfo = { nullptr };
+-        GetModuleInformation(GetCurrentProcess(), GetModuleHandle(nullptr), &modInfo, sizeof(MODULEINFO));
+-
+-        const char* start_offset = reinterpret_cast<const char *>(modInfo.lpBaseOfDll);
+-        const uintptr_t size = static_cast<uintptr_t>(modInfo.SizeOfImage);
+-
+-        intptr_t pos = 0;
+-        const uintptr_t searchLen = static_cast<uintptr_t>(strlen(mask) - 1);
+-
+-        for (const char* retAddress = start_offset; retAddress < start_offset + size; retAddress++) {
+-            if (*retAddress == pattern[pos] || mask[pos] == '?') {
+-                if (mask[pos + 1] == '\0')
+-                    addresses.push_back(reinterpret_cast<uintptr_t>(retAddress) - searchLen);
+-                pos++;
+-            }
+-            else {
+-                pos = 0;
+-            }
+-        }
++        const ParsedPattern p = parseMask(pattern, mask);
++        std::vector<uintptr_t> addresses;
++        scanModule(p, [&](uintptr_t match) { addresses.push_back(match); return true; });
+         return addresses;
+     }
+ 
+     uintptr_t FindPattern(const char* pattStr) {
+-        std::vector<std::string> bytesStr = split(pattStr, ' ');
+-
+-        MODULEINFO modInfo{};
+-        GetModuleInformation(GetCurrentProcess(), GetModuleHandle(nullptr), &modInfo, sizeof(MODULEINFO));
+-
+-        auto* start_offset = static_cast<uint8_t*>(modInfo.lpBaseOfDll);
+-        const auto size = static_cast<uintptr_t>(modInfo.SizeOfImage);
+-
+-        uintptr_t pos = 0;
+-        const uintptr_t searchLen = bytesStr.size();
+-        std::vector<uint8_t> bytes;
+-        // Thanks Zolika for the performance improvement!
+-        for (const auto& str : bytesStr) {
+-            if (str == "??" || str == "?") bytes.push_back(0);
+-            else bytes.push_back(static_cast<uint8_t>(std::strtoul(str.c_str(), nullptr, 16)));
+-        }
+-
+-        for (auto* retAddress = start_offset; retAddress < start_offset + size; retAddress++) {
+-            if (bytesStr[pos] == "??" || bytesStr[pos] == "?" ||
+-                *retAddress == bytes[pos]) {
+-                if (pos + 1 == bytesStr.size())
+-                    return (reinterpret_cast<uintptr_t>(retAddress) - searchLen + 1);
+-                pos++;
+-            }
+-            else {
+-                pos = 0;
+-            }
++        const ParsedPattern p = parseIda(pattStr);
++        if (!p.valid) {
++            logger.Write(ERROR, "Malformed pattern string: [%s]", pattStr ? pattStr : "(null)");
++            return 0;
+         }
+-        return 0;
++        uintptr_t result = 0;
++        scanModule(p, [&](uintptr_t match) { result = match; return false; });
++        return result;
+     }
+ }
+diff
+--- a/Gears/Memory/NativeMemory.hpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/Memory/NativeMemory.hpp	2026-12-12 19:23:27.305675218 +0000
+@@ -1,12 +1,29 @@
+ #pragma once
+ #include <cstdint>
++#include <cstddef>
+ #include <vector>
+ 
+ namespace mem {
+ void init();
+-uintptr_t FindPattern(const char* pattern, const char* mask); 
++
++// Finds the first match in the main module image.
++// pattern/mask: classic style. mask 'x' = must match, '?' = wildcard. strlen(mask) is the pattern length.
++// Returns the address of the first byte of the match, or 0 when not found.
++uintptr_t FindPattern(const char* pattern, const char* mask);
++
++// IDA style: "48 8B ? ? ? ? 74 ??". Returns 0 when not found or when the string is malformed.
+ uintptr_t FindPattern(const char* pattStr);
++
+ std::vector<uintptr_t> FindPatterns(const char* pattern, const char* mask);
++
++// True when [ptr, ptr + size) is committed, readable memory. Use before following
++// pointers that came out of game structures (wheels, handling, model info).
++bool IsReadable(const void* ptr, size_t size);
++bool IsReadable(uintptr_t ptr, size_t size);
++
++// True when mem::init() resolved the functions required to translate entity handles.
++bool IsInitialized();
++
+ extern uintptr_t(*GetAddressOfEntity)(int entity);
+ extern uintptr_t(*GetModelInfo)(unsigned int modelHash, int* index);
+ }
+diff
+--- a/Gears/Memory/VehicleBone.cpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/Memory/VehicleBone.cpp	2026-12-12 19:25:26.628547117 +0000
+@@ -5,6 +5,7 @@
+ 
+ #include "VehicleBone.h"
+ #include "VehicleExtensions.hpp"
++#include "NativeMemory.hpp"
+ #include <inc/natives.h>
+ #include <map>
+ 
+@@ -12,6 +13,39 @@
+ 
+ namespace {
+     std::map<std::pair<Hash, int>, NativeMatrix4x4> matrixCache;
++
++    // Walks CVehicle -> fragInst -> cache entry -> skeleton -> object matrices and returns the matrix
++    // of the bone, or nullptr when any link is missing/unreadable (vehicle streaming out, bone
++    // index out of range, layout change on a new game build, ...).
++    NativeMatrix4x4* ResolveObjectMatrix(Vehicle vehicle, int boneIndex) {
++        if (boneIndex < 0)
++            return nullptr;
++
++        auto address = VExt::GetAddress(vehicle);
++        if (address == nullptr || !mem::IsReadable(address + 0x30, sizeof(uint64_t)))
++            return nullptr;
++
++        auto inst = *reinterpret_cast<VehicleBones::fragInstGta**>(address + 0x30);
++        if (!mem::IsReadable(inst, sizeof(VehicleBones::fragInstGta)))
++            return nullptr;
++
++        auto cacheEntry = inst->CacheEntry;
++        if (!mem::IsReadable(cacheEntry, sizeof(VehicleBones::fragCacheEntry)))
++            return nullptr;
++
++        auto skeleton = cacheEntry->Skeleton;
++        if (!mem::IsReadable(skeleton, sizeof(VehicleBones::crSkeleton)))
++            return nullptr;
++
++        if (boneIndex >= skeleton->NumBones || skeleton->ObjectMatrices == nullptr)
++            return nullptr;
++
++        NativeMatrix4x4* matrix = &skeleton->ObjectMatrices[boneIndex];
++        if (!mem::IsReadable(matrix, sizeof(NativeMatrix4x4)))
++            return nullptr;
++
++        return matrix;
++    }
+ }
+ 
+ void VehicleBones::RotateAxisAbsolute(Vehicle vehicle, int index, Vector3 axis, float radians) {
+@@ -21,11 +55,10 @@
+         return;
+     }
+ 
+-    auto address = VExt::GetAddress(vehicle);
+-    auto fragInstGtaPtr = *reinterpret_cast<uint64_t*>(address + 0x30);
+-    auto inst = reinterpret_cast<fragInstGta*>(fragInstGtaPtr);
++    NativeMatrix4x4* matrix = ResolveObjectMatrix(vehicle, index);
++    if (matrix == nullptr)
++        return;
+ 
+-    NativeMatrix4x4* matrix = &(inst->CacheEntry->Skeleton->ObjectMatrices[index]);
+     NativeMatrix4x4 o = originalMatrix->second;
+     Vector3 scalar { 1.0f, 1.0f, 1.0f };
+     o = Scaling(scalar) * RotationAxis(axis, radians) * o;
+@@ -34,22 +67,20 @@
+ }
+ 
+ void VehicleBones::RotateAxis(Vehicle vehicle, int index, Vector3 axis, float radians) {
+-    auto address = VExt::GetAddress(vehicle);
+-    auto fragInstGtaPtr = *reinterpret_cast<uint64_t*>(address + 0x30);
+-    auto inst = reinterpret_cast<fragInstGta*>(fragInstGtaPtr);
++    NativeMatrix4x4* matrix = ResolveObjectMatrix(vehicle, index);
++    if (matrix == nullptr)
++        return;
+ 
+-    NativeMatrix4x4* matrix = &(inst->CacheEntry->Skeleton->ObjectMatrices[index]);
+     Vector3 scalar { 1.0f, 1.0f, 1.0f };
+     NativeMatrix4x4 newMatrix = Scaling(scalar) * RotationAxis(axis, radians) * (*matrix);
+     *matrix = newMatrix;
+ }
+ 
+ void VehicleBones::Scale(Vehicle vehicle, int boneIndex, Vector3 scalar) {
+-    auto address = VExt::GetAddress(vehicle);
+-    auto fragInstGtaPtr = *reinterpret_cast<uint64_t*>(address + 0x30);
+-    auto inst = reinterpret_cast<fragInstGta*>(fragInstGtaPtr);
++    NativeMatrix4x4* matrix = ResolveObjectMatrix(vehicle, boneIndex);
++    if (matrix == nullptr)
++        return;
+ 
+-    NativeMatrix4x4* matrix = &(inst->CacheEntry->Skeleton->ObjectMatrices[boneIndex]);
+     NativeMatrix4x4 newMatrix = Scaling(scalar) * (*matrix);
+     *matrix = newMatrix;
+ }
+@@ -64,11 +95,9 @@
+     auto model = ENTITY::GET_ENTITY_MODEL(vehicle);
+ 
+     if (matrixCache.find(std::make_pair(model, boneIndex)) == matrixCache.end()) {
+-        auto address = VExt::GetAddress(vehicle);
+-        auto fragInstGtaPtr = *reinterpret_cast<uint64_t*>(address + 0x30);
+-        auto inst = reinterpret_cast<VehicleBones::fragInstGta*>(fragInstGtaPtr);
+-
+-        NativeMatrix4x4* matrix = &(inst->CacheEntry->Skeleton->ObjectMatrices[boneIndex]);
++        NativeMatrix4x4* matrix = ResolveObjectMatrix(vehicle, boneIndex);
++        if (matrix == nullptr)
++            return;
+ 
+         matrixCache[std::make_pair(model, boneIndex)] = *matrix;
+     }
+diff
+--- a/Gears/Memory/VehicleExtensions.cpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/Memory/VehicleExtensions.cpp	2026-12-12 19:25:35.365768654 +0000
+@@ -24,6 +24,38 @@
+         return static_cast<T>((T{} < val) - (val < T{}));
+     }
+ 
++    // Zero filled stand-in for a vehicle object. Getters/setters that don't null-check read zeros from it
++    // and writes land harmlessly, instead of dereferencing nullptr when the handle is stale/invalid
++    // or when the entity lookup function could not be located on this game build.
++    alignas(16) BYTE g_nullVehicle[0x4000] = {};
++
++    BYTE* SafeBase(Vehicle handle) {
++        BYTE* base = VehicleExtensions::GetAddress(handle);
++        return base ? base : g_nullVehicle;
++    }
++
++    // Wheel structs are reached through pointers inside the vehicle. Make sure a pointer is usable
++    // before following it.
++    bool ValidPtr(uint64_t ptr, size_t span) {
++        return ptr != 0 && mem::IsReadable(static_cast<uintptr_t>(ptr), span);
++    }
++
++    alignas(16) BYTE g_nullWheel[0x800] = {};
++    alignas(16) BYTE g_nullHandling[0x400] = {};
++
++    // Returns the address of wheel [index] of the wheel pointer array at wheelArray.
++    // Never returns 0: stale, null or unreadable entries resolve to a zeroed stand-in struct.
++    uint64_t WheelAt(uint64_t wheelArray, size_t index) {
++        const uint64_t fallback = reinterpret_cast<uint64_t>(g_nullWheel);
++        if (!ValidPtr(wheelArray + 0x008 * index, sizeof(uint64_t))) return fallback;
++        const uint64_t wheel = *reinterpret_cast<uint64_t*>(wheelArray + 0x008 * index);
++        if (!ValidPtr(wheel, 0x230)) return fallback;
++        return wheel;
++    }
++
++    // Set to true by VehicleExtensions::Init() when everything required for gearbox work was located.
++    bool g_coreReady = false;
++
+     int rocketBoostActiveOffset = 0;
+     int rocketBoostChargeOffset = 0;
+     int hoverTransformRatioOffset = 0;
+@@ -351,135 +383,174 @@
+ 
+     wheelDownforceOffset = addr == 0 ? 0 : *(int*)(addr + 2) + 0x16;
+     logger.Write(wheelDownforceOffset == 0 ? WARN : DEBUG, "Wheel Downforce Offset: 0x%X", wheelDownforceOffset);
++
++    // Everything below is required for the gearbox to be driven safely. Without it the mod would
++    // be reading/writing against a guessed layout, so report it and let the caller disable features.
++    struct Required { const char* name; bool ok; };
++    const Required required[] = {
++        { "GetAddressOfEntity", mem::GetAddressOfEntity != nullptr },
++        { "Next gear",          nextGearOffset != 0 },
++        { "Current gear",       currentGearOffset != 0 },
++        { "Top gear",           topGearOffset != 0 },
++        { "Gear ratios",        gearRatiosOffset != 0 },
++        { "Drive force",        driveForceOffset != 0 },
++        { "RPM",                currentRPMOffset != 0 },
++        { "Clutch",             clutchOffset != 0 },
++        { "Throttle",           throttleOffset != 0 },
++        { "Handling pointer",   handlingOffset != 0 },
++        { "Wheels pointer",     wheelsPtrOffset != 0 },
++        { "Wheel count",        numWheelsOffset != 0 },
++    };
++
++    g_coreReady = true;
++    for (const auto& r : required) {
++        if (!r.ok) {
++            g_coreReady = false;
++            logger.Write(ERROR, "Required component not found: %s", r.name);
++        }
++    }
++    if (g_coreReady) {
++        logger.Write(INFO, "All required vehicle offsets resolved");
++    }
++    else {
++        logger.Write(ERROR, "Required vehicle offsets are missing for this game build (%d). "
++                            "Manual transmission will be disabled to avoid crashes.", static_cast<int>(g_gameVersion));
++    }
+ }
+ 
+ BYTE *VehicleExtensions::GetAddress(Vehicle handle) {
++    if (mem::GetAddressOfEntity == nullptr || handle == 0)
++        return nullptr;
+     return reinterpret_cast<BYTE *>(mem::GetAddressOfEntity(handle));
+ }
+ 
++bool VehicleExtensions::IsReady() {
++    return g_coreReady;
++}
++
+ bool VehicleExtensions::GetRocketBoostActive(Vehicle handle) {
+     if (rocketBoostActiveOffset == 0) return false;
+-    return *reinterpret_cast<bool *>(GetAddress(handle) + rocketBoostActiveOffset);
++    return *reinterpret_cast<bool *>(SafeBase(handle) + rocketBoostActiveOffset);
+ }
+ 
+ void VehicleExtensions::SetRocketBoostActive(Vehicle handle, bool val) {
+     if (rocketBoostActiveOffset == 0) return;
+-    *reinterpret_cast<bool *>(GetAddress(handle) + rocketBoostActiveOffset) = val;
++    *reinterpret_cast<bool *>(SafeBase(handle) + rocketBoostActiveOffset) = val;
+ }
+ 
+ float VehicleExtensions::GetRocketBoostCharge(Vehicle handle) {
+     if (rocketBoostChargeOffset == 0) return 0.0f;
+-    return *reinterpret_cast<float *>(GetAddress(handle) + rocketBoostChargeOffset);
++    return *reinterpret_cast<float *>(SafeBase(handle) + rocketBoostChargeOffset);
+ }
+ 
+ void VehicleExtensions::SetRocketBoostCharge(Vehicle handle, float value) {
+     if (rocketBoostChargeOffset == 0) return;
+-    *reinterpret_cast<float *>(GetAddress(handle) + rocketBoostChargeOffset) = value;
++    *reinterpret_cast<float *>(SafeBase(handle) + rocketBoostChargeOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetHoverTransformRatio(Vehicle handle) {
+     if (hoverTransformRatioOffset == 0) return false;
+-    return *reinterpret_cast<float *>(GetAddress(handle) + hoverTransformRatioOffset);
++    return *reinterpret_cast<float *>(SafeBase(handle) + hoverTransformRatioOffset);
+ }
+ 
+ void VehicleExtensions::SetHoverTransformRatio(Vehicle handle, float value) {
+     if (hoverTransformRatioOffset == 0) return;
+-    *reinterpret_cast<float *>(GetAddress(handle) + hoverTransformRatioOffset) = value;
++    *reinterpret_cast<float *>(SafeBase(handle) + hoverTransformRatioOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetHoverTransformRatioLerp(Vehicle handle) {
+     if (hoverTransformRatioLerpOffset == 0) return 0.0f;
+-    return *reinterpret_cast<float *>(GetAddress(handle) + hoverTransformRatioLerpOffset);
++    return *reinterpret_cast<float *>(SafeBase(handle) + hoverTransformRatioLerpOffset);
+ }
+ 
+ void VehicleExtensions::SetHoverTransformRatioLerp(Vehicle handle, float value) {
+     if (hoverTransformRatioLerpOffset == 0) return;
+-    *reinterpret_cast<float *>(GetAddress(handle) + hoverTransformRatioLerpOffset) = value;
++    *reinterpret_cast<float *>(SafeBase(handle) + hoverTransformRatioLerpOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetFuelLevel(Vehicle handle) {
+     if (fuelLevelOffset == 0) return 0.0f;
+-    return *reinterpret_cast<float *>(GetAddress(handle) + fuelLevelOffset);
++    return *reinterpret_cast<float *>(SafeBase(handle) + fuelLevelOffset);
+ }
+ 
+ void VehicleExtensions::SetFuelLevel(Vehicle handle, float value) {
+     if (fuelLevelOffset == 0) return;
+-    *reinterpret_cast<float *>(GetAddress(handle) + fuelLevelOffset) = value;
++    *reinterpret_cast<float *>(SafeBase(handle) + fuelLevelOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetOilLevel(Vehicle handle) {
+     if (fuelLevelOffset == 0) return 0.0f;
+-    return *reinterpret_cast<float*>(GetAddress(handle) + oilLevelOffset);
++    return *reinterpret_cast<float*>(SafeBase(handle) + oilLevelOffset);
+ }
+ 
+ void VehicleExtensions::SetOilLevel(Vehicle handle, float value) {
+     if (fuelLevelOffset == 0) return;
+-    *reinterpret_cast<float*>(GetAddress(handle) + oilLevelOffset) = value;
++    *reinterpret_cast<float*>(SafeBase(handle) + oilLevelOffset) = value;
+ }
+ 
+ uint32_t VehicleExtensions::GetLightsBroken(Vehicle handle) {
+     if (lightsBrokenOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<uint32_t*>(address + lightsBrokenOffset);
+ }
+ 
+ void VehicleExtensions::SetLightsBroken(Vehicle handle, uint32_t value) {
+     if (lightsBrokenOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<uint32_t*>(address + lightsBrokenOffset) = value;
+ }
+ 
+ uint32_t VehicleExtensions::GetLightsBrokenVisual(Vehicle handle) {
+     if (lightsBrokenVisuallyOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<uint32_t*>(address + lightsBrokenVisuallyOffset);
+ }
+ 
+ void VehicleExtensions::SetLightsBrokenVisual(Vehicle handle, uint32_t value) {
+     if (lightsBrokenVisuallyOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<uint32_t*>(address + lightsBrokenVisuallyOffset) = value;
+ }
+ 
+ uint16_t VehicleExtensions::GetGearNext(Vehicle handle) {
+     if (nextGearOffset == 0) return 0;
+-    return *reinterpret_cast<const uint16_t *>(GetAddress(handle) + nextGearOffset);
++    return *reinterpret_cast<const uint16_t *>(SafeBase(handle) + nextGearOffset);
+ }
+ 
+ void VehicleExtensions::SetGearNext(Vehicle handle, uint16_t value) {
+     if (nextGearOffset == 0) return;
+-    *reinterpret_cast<uint16_t *>(GetAddress(handle) + nextGearOffset) = value;
++    *reinterpret_cast<uint16_t *>(SafeBase(handle) + nextGearOffset) = value;
+ }
+ 
+ uint16_t VehicleExtensions::GetGearCurr(Vehicle handle) {
+     if (currentGearOffset == 0) return 0;
+-    return *reinterpret_cast<const uint16_t *>(GetAddress(handle) + currentGearOffset);
++    return *reinterpret_cast<const uint16_t *>(SafeBase(handle) + currentGearOffset);
+ }
+ 
+ void VehicleExtensions::SetGearCurr(Vehicle handle, uint16_t value) {
+     if (currentGearOffset == 0) return;
+-    *reinterpret_cast<uint16_t *>(GetAddress(handle) + currentGearOffset) = value;
++    *reinterpret_cast<uint16_t *>(SafeBase(handle) + currentGearOffset) = value;
+ }
+ 
+ uint8_t VehicleExtensions::GetTopGear(Vehicle handle) {
+     if (topGearOffset == 0) return 0;
+-    return *reinterpret_cast<uint8_t *>(GetAddress(handle) + topGearOffset);
++    return *reinterpret_cast<uint8_t *>(SafeBase(handle) + topGearOffset);
+ }
+ 
+ void VehicleExtensions::SetTopGear(Vehicle handle, uint8_t value) {
+     if (topGearOffset == 0) return;
+-    *reinterpret_cast<uint8_t *>(GetAddress(handle) + topGearOffset) = value;
++    *reinterpret_cast<uint8_t *>(SafeBase(handle) + topGearOffset) = value;
+ }
+ 
+ float* VehicleExtensions::GetGearRatioPtr(Vehicle handle, uint8_t gear) {
+     if (gearRatiosOffset == 0) return nullptr;
+     return reinterpret_cast<float*>(
+-        GetAddress(handle) + gearRatiosOffset + gear * sizeof(float));
++        SafeBase(handle) + gearRatiosOffset + gear * sizeof(float));
+ }
+ 
+ std::vector<float> VehicleExtensions::GetGearRatios(Vehicle handle) {
+     if (gearRatiosOffset == 0) return {};
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     std::vector<float> ratios(GetTopGear(handle) + 1);
+     for (int gear = 0; gear < GetTopGear(handle) + 1; ++gear) {
+         ratios[gear] = *reinterpret_cast<float *>(address + gearRatiosOffset + gear * sizeof(float));
+@@ -489,7 +560,7 @@
+ 
+ void VehicleExtensions::SetGearRatios(Vehicle handle, const std::vector<float>& values) {
+     if (gearRatiosOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     for (uint8_t gear = 0; gear < values.size(); ++gear) {
+         *reinterpret_cast<float *>(address + gearRatiosOffset + gear * sizeof(float)) = values[gear];
+     }
+@@ -497,42 +568,42 @@
+ 
+ float VehicleExtensions::GetDriveForce(Vehicle handle) {
+     if (driveForceOffset == 0) return 0.0f;
+-    return *reinterpret_cast<float *>(GetAddress(handle) + driveForceOffset);
++    return *reinterpret_cast<float *>(SafeBase(handle) + driveForceOffset);
+ }
+ 
+ void VehicleExtensions::SetDriveForce(Vehicle handle, float value) {
+     if (driveForceOffset == 0) return;
+-    *reinterpret_cast<float *>(GetAddress(handle) + driveForceOffset) = value;
++    *reinterpret_cast<float *>(SafeBase(handle) + driveForceOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetInitialDriveMaxFlatVel(Vehicle handle) {
+     if (initialDriveMaxFlatVelOffset == 0) return 0.0f;
+-    return *reinterpret_cast<float *>(GetAddress(handle) + initialDriveMaxFlatVelOffset);
++    return *reinterpret_cast<float *>(SafeBase(handle) + initialDriveMaxFlatVelOffset);
+ }
+ 
+ void VehicleExtensions::SetInitialDriveMaxFlatVel(Vehicle handle, float value) {
+     if (initialDriveMaxFlatVelOffset == 0) return;
+-    *reinterpret_cast<float *>(GetAddress(handle) + initialDriveMaxFlatVelOffset) = value;
++    *reinterpret_cast<float *>(SafeBase(handle) + initialDriveMaxFlatVelOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetDriveMaxFlatVel(Vehicle handle) {
+     if (driveMaxFlatVelOffset == 0) return 0.0f;
+-    return *reinterpret_cast<float *>(GetAddress(handle) + driveMaxFlatVelOffset);
++    return *reinterpret_cast<float *>(SafeBase(handle) + driveMaxFlatVelOffset);
+ }
+ 
+ void VehicleExtensions::SetDriveMaxFlatVel(Vehicle handle, float value) {
+     if (driveMaxFlatVelOffset == 0) return;
+-    *reinterpret_cast<float *>(GetAddress(handle) + driveMaxFlatVelOffset) = value;
++    *reinterpret_cast<float *>(SafeBase(handle) + driveMaxFlatVelOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetCurrentRPM(Vehicle handle) {
+     if (currentRPMOffset == 0) return 0.0f;
+-    return *reinterpret_cast<const float *>(GetAddress(handle) + currentRPMOffset);
++    return *reinterpret_cast<const float *>(SafeBase(handle) + currentRPMOffset);
+ }
+ 
+ void VehicleExtensions::SetCurrentRPM(Vehicle handle, float value) {
+     if (currentRPMOffset == 0) return;
+-    *reinterpret_cast<float *>(GetAddress(handle) + currentRPMOffset) = value;
++    *reinterpret_cast<float *>(SafeBase(handle) + currentRPMOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetClutch(Vehicle handle) {
+@@ -543,20 +614,20 @@
+ 
+ void VehicleExtensions::SetClutch(Vehicle handle, float value) {
+     if (clutchOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<float *>(address + clutchOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetThrottle(Vehicle handle) {
+     if (throttleOffset == 0) return 0.0f;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<float *>(address + throttleOffset);
+ }
+ 
+ // Seems to just control the sound.
+ void VehicleExtensions::SetThrottle(Vehicle handle, float value) {
+     if (throttleOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<float *>(address + throttleOffset) = value;
+ }
+ 
+@@ -568,7 +639,7 @@
+ 
+ void VehicleExtensions::SetTurbo(Vehicle handle, float value) {
+     if (turboOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<float *>(address + turboOffset) = value;
+ }
+ 
+@@ -580,14 +651,20 @@
+ 
+ void VehicleExtensions::SetArenaBoost(Vehicle handle, float value) {
+     if (arenaBoostOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<float*>(address + arenaBoostOffset) = value;
+ }
+ 
+ uint64_t VehicleExtensions::GetHandlingPtr(Vehicle handle) {
+-    if (handlingOffset == 0) return 0;
+-    auto address = GetAddress(handle);
+-    return *reinterpret_cast<uint64_t*>(address + handlingOffset);
++    // Callers dereference this directly (handlingPtr + hOffsets.xxx), so hand out a zeroed stand-in
++    // instead of 0 / a dangling pointer when the real handling data can't be reached.
++    const uint64_t fallback = reinterpret_cast<uint64_t>(g_nullHandling);
++    if (handlingOffset == 0) return fallback;
++    auto address = GetAddress(handle);
++    if (address == nullptr) return fallback;
++    const uint64_t ptr = *reinterpret_cast<uint64_t*>(address + handlingOffset);
++    if (!ValidPtr(ptr, 0x140)) return fallback;
++    return ptr;
+ }
+ 
+ void VehicleExtensions::SetHandlingPtr(Vehicle handle, uint64_t value) {
+@@ -599,19 +676,19 @@
+ 
+ uint32_t VehicleExtensions::GetLightStates(Vehicle handle) {
+     if (lightStatesOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<uint32_t*>(address + lightStatesOffset);
+ }
+ 
+ void VehicleExtensions::SetLightStates(Vehicle handle, uint32_t value) {
+     if (lightStatesOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<uint32_t*>(address + lightStatesOffset) = value;
+ }
+ 
+ bool VehicleExtensions::GetIndicatorHigh(Vehicle handle, int gameTime) {
+     if (indicatorTimingOffset == 0) return false;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+ 
+     auto a = *reinterpret_cast<uint32_t*>(address + indicatorTimingOffset);
+     a += (uint32_t)gameTime;
+@@ -622,103 +699,103 @@
+ 
+ float VehicleExtensions::GetGravity(Vehicle handle) {
+     if (gravityOffset == 0) return 0.0f;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<float*>(address + gravityOffset);
+ }
+ 
+ void VehicleExtensions::SetGravity(Vehicle handle, float value) {
+     if (gravityOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<float*>(address + gravityOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetSteeringInputAngle(Vehicle handle) {
+     if (steeringAngleInputOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<float *>(address + steeringAngleInputOffset);
+ }
+ 
+ void VehicleExtensions::SetSteeringInputAngle(Vehicle handle, float value) {
+     if (steeringAngleInputOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<float *>(address + steeringAngleInputOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetSteeringAngle(Vehicle handle) {
+     if (steeringAngleOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<float *>(address + steeringAngleOffset);
+ }
+ 
+ void VehicleExtensions::SetSteeringAngle(Vehicle handle, float value) {
+     if (steeringAngleOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<float *>(address + steeringAngleOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetThrottleP(Vehicle handle) {
+     if (throttlePOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<float *>(address + throttlePOffset);
+ }
+ 
+ void VehicleExtensions::SetThrottleP(Vehicle handle, float value) {
+     if (throttlePOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<float *>(address + throttlePOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetBrakeP(Vehicle handle) {
+     if (brakePOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<float *>(address + brakePOffset);
+ }
+ 
+ void VehicleExtensions::SetBrakeP(Vehicle handle, float value) {
+     if (brakePOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<float *>(address + brakePOffset) = value;
+ }
+ 
+ bool VehicleExtensions::GetHandbrake(Vehicle handle) {
+     if (handbrakeOffset == 0) return false;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<bool *>(address + handbrakeOffset);
+ }
+ 
+ void VehicleExtensions::SetHandbrake(Vehicle handle, bool value) {
+     if (handbrakeOffset == 0) return;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     *reinterpret_cast<bool*>(address + handbrakeOffset) = value;
+ }
+ 
+ float VehicleExtensions::GetDirtLevel(Vehicle handle) {
+     if (dirtLevelOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<float *>(address + dirtLevelOffset);
+ }
+ 
+ float VehicleExtensions::GetEngineTemp(Vehicle handle) {
+     if (engineTempOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<float *>(address + engineTempOffset);
+ }
+ 
+ float VehicleExtensions::GetDashSpeed(Vehicle handle) {
+     if (dashSpeedOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<float *>(address + dashSpeedOffset);
+ }
+ 
+ int VehicleExtensions::GetModelType(Vehicle handle) {
+     if (modelTypeOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<int *>(address + modelTypeOffset);
+ }
+ 
+ uint64_t VehicleExtensions::GetWheelsPtr(Vehicle handle) {
+     if (wheelsPtrOffset == 0) return 0;
+-    auto address = GetAddress(handle);
++    auto address = SafeBase(handle);
+     return *reinterpret_cast<uint64_t *>(address + wheelsPtrOffset);
+ }
+ 
+@@ -726,7 +803,10 @@
+     if (numWheelsOffset == 0) return 0;
+     auto address = GetAddress(handle);
+     if (address == 0) return 0;
+-    return *reinterpret_cast<int *>(address + numWheelsOffset);
++    const int count = *reinterpret_cast<int *>(address + numWheelsOffset);
++    // Real vehicles have 2..16 wheels; anything else means the offset is wrong or the data is stale.
++    if (count < 0 || count > 32) return 0;
++    return static_cast<uint8_t>(count);
+ }
+ 
+ float VehicleExtensions::GetDriveBiasFront(Vehicle handle) {
+@@ -772,7 +852,7 @@
+     auto numWheels = GetNumWheels(handle);
+     std::vector<uint64_t> wheelPtrs(numWheels);
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         wheelPtrs[i] = wheelAddr;
+     }
+     return wheelPtrs;
+@@ -782,7 +862,7 @@
+     auto wheelPtr = GetWheelsPtr(handle);
+ 
+     auto offset = g_gameVersion >= G_VER_1_0_944_2_STEAM ? 0x080 : 0;
+-    if (offset == 0)
++    if (offset == 0 || !ValidPtr(wheelPtr, offset + sizeof(float)))
+         return 0.0f;
+ 
+     return *reinterpret_cast<float *>(wheelPtr + offset);
+@@ -792,7 +872,7 @@
+     auto wheelPtr = GetWheelsPtr(handle);
+     auto offset = g_gameVersion >= G_VER_1_0_944_2_STEAM ? 0x07C : 0;
+ 
+-    if (offset == 0)
++    if (offset == 0 || !ValidPtr(wheelPtr, offset + sizeof(float)))
+         return;
+ 
+     *reinterpret_cast<float *>(wheelPtr + offset) = height;
+@@ -803,7 +883,7 @@
+     if (index > GetNumWheels(handle))
+         return 0xFF; // Hope this doesn't backfire LMAO
+ 
+-    auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+     return *reinterpret_cast<uint8_t*>(wheelAddr + 0x108); // pray to R* devs this doesn't change
+ }
+ 
+@@ -848,7 +928,7 @@
+     if (wheelHealthOffset == 0) return healths;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         healths[i] = *reinterpret_cast<float *>(wheelAddr + wheelHealthOffset);
+     }
+     return healths;
+@@ -861,7 +941,7 @@
+     auto numWheels = GetNumWheels(handle);
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         *reinterpret_cast<float *>(wheelAddr + wheelHealthOffset) = health;
+     }
+ }
+@@ -871,7 +951,7 @@
+     std::vector<float> mults(GetNumWheels(handle));
+ 
+     for (uint8_t i = 0; i < mults.size(); ++i) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         mults[i] = *reinterpret_cast<float*>(wheelAddr + wheelSteerMultOffset);
+     }
+ 
+@@ -882,7 +962,7 @@
+     auto wheelPtr = GetWheelsPtr(handle);
+ 
+     for (uint8_t i = 0; i < values.size(); i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         *reinterpret_cast<float*>(wheelAddr + wheelSteerMultOffset) = values[i];
+     }
+ }
+@@ -940,7 +1020,7 @@
+     if (wheelSuspensionCompressionOffset == 0) return compressions;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         compressions[i] = *reinterpret_cast<float *>(wheelAddr + wheelSuspensionCompressionOffset);
+     }
+     return compressions;
+@@ -955,7 +1035,7 @@
+     if (wheelSteeringAngleOffset == 0) return angles;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         angles[i] = *reinterpret_cast<float *>(wheelAddr + wheelSteeringAngleOffset);
+     }
+     return angles;
+@@ -1034,7 +1114,7 @@
+     if (wheelAngularVelocityOffset == 0) return speeds;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         speeds[i] = -*reinterpret_cast<float *>(wheelAddr + wheelAngularVelocityOffset);
+     }
+     return speeds;
+@@ -1046,7 +1126,7 @@
+ 
+     auto wheelPtr = GetWheelsPtr(handle);
+ 
+-    auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+     *reinterpret_cast<float*>(wheelAddr + wheelAngularVelocityOffset) = value;
+ }
+ 
+@@ -1068,7 +1148,7 @@
+ 
+     auto wheelPtr = GetWheelsPtr(handle);
+ 
+-    auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+     *reinterpret_cast<float *>(wheelAddr + wheelTractionVectorLengthOffset) = value;
+ }
+ 
+@@ -1080,7 +1160,7 @@
+     if (wheelTractionVectorLengthOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = (-*reinterpret_cast<float *>(wheelAddr + wheelTractionVectorLengthOffset));
+     }
+     return values;
+@@ -1094,7 +1174,7 @@
+     if (wheelTractionVectorYOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = (-*reinterpret_cast<float*>(wheelAddr + wheelTractionVectorYOffset));
+     }
+     return values;
+@@ -1108,7 +1188,7 @@
+     if (wheelTractionVectorXOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = (-*reinterpret_cast<float*>(wheelAddr + wheelTractionVectorXOffset));
+     }
+     return values;
+@@ -1122,7 +1202,7 @@
+     if (wheelMatTyreGripOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = (*reinterpret_cast<float*>(wheelAddr + wheelMatTyreGripOffset));
+     }
+     return values;
+@@ -1136,7 +1216,7 @@
+     if (wheelMatWetGripOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = (*reinterpret_cast<float*>(wheelAddr + wheelMatWetGripOffset));
+     }
+     return values;
+@@ -1150,7 +1230,7 @@
+     if (wheelMatTyreDragOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = (*reinterpret_cast<float*>(wheelAddr + wheelMatTyreDragOffset));
+     }
+     return values;
+@@ -1164,7 +1244,7 @@
+     if (wheelMatTopSpeedMultOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = (*reinterpret_cast<float*>(wheelAddr + wheelMatTopSpeedMultOffset));
+     }
+     return values;
+@@ -1178,7 +1258,7 @@
+     if (wheelMatTypeOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = (*reinterpret_cast<uint16_t*>(wheelAddr + wheelMatTypeOffset));
+     }
+     return values;
+@@ -1193,7 +1273,7 @@
+     if (wheelPowerOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; ++i) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = *reinterpret_cast<float *>(wheelAddr + wheelPowerOffset);
+     }
+     return values;
+@@ -1205,7 +1285,7 @@
+ 
+     auto wheelPtr = GetWheelsPtr(handle);
+ 
+-    auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+     *reinterpret_cast<float *>(wheelAddr + wheelPowerOffset) = value;
+ }
+ 
+@@ -1217,7 +1297,7 @@
+     if (wheelBrakeOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; ++i) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = *reinterpret_cast<float *>(wheelAddr + wheelBrakeOffset);
+     }
+     return values;
+@@ -1229,7 +1309,7 @@
+ 
+     auto wheelPtr = GetWheelsPtr(handle);
+ 
+-    auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+     *reinterpret_cast<float *>(wheelAddr + wheelBrakeOffset) = value;
+ }
+ 
+@@ -1238,7 +1318,7 @@
+     if (wheelDriveFlagsOffset == 0) return false;
+ 
+     auto wheelPtr = GetWheelsPtr(handle);
+-    auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+     auto wheelFlags = *reinterpret_cast<uint32_t*>(wheelAddr + wheelDriveFlagsOffset);
+     return wheelFlags & eWheelDriveFlag::FLAG_WD_ABS;
+ }
+@@ -1249,7 +1329,7 @@
+ 
+     auto wheelPtr = GetWheelsPtr(handle);
+ 
+-    auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+     auto wheelFlags = *reinterpret_cast<uint32_t*>(wheelAddr + wheelDriveFlagsOffset);
+     if (value) {
+         *reinterpret_cast<uint32_t*>(wheelAddr + wheelDriveFlagsOffset) = wheelFlags | eWheelDriveFlag::FLAG_WD_ABS;
+@@ -1267,7 +1347,7 @@
+     if (wheelDriveFlagsOffset == 0) return flags;
+ 
+     for (auto i = 0; i < numWheels; ++i) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         flags[i] = *reinterpret_cast<uint32_t*>(wheelAddr + wheelDriveFlagsOffset);
+     }
+     return flags;
+@@ -1278,7 +1358,7 @@
+     if (wheelFlagsOffset == 0) return false;
+ 
+     auto wheelPtr = GetWheelsPtr(handle);
+-    auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+     auto wheelFlags = *reinterpret_cast<uint32_t*>(wheelAddr + wheelFlagsOffset);
+     return wheelFlags & eWheelFlag::FLAG_IS_STEERED;
+ }
+@@ -1288,7 +1368,7 @@
+     if (wheelFlagsOffset == 0) return false;
+ 
+     auto wheelPtr = GetWheelsPtr(handle);
+-    auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+     auto wheelFlags = *reinterpret_cast<uint32_t *>(wheelAddr + wheelFlagsOffset);
+     return wheelFlags & eWheelFlag::FLAG_IS_DRIVEN;
+ }
+@@ -1301,7 +1381,7 @@
+     if (wheelFlagsOffset == 0) return flags;
+ 
+     for (auto i = 0; i < numWheels; ++i) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t *>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         flags[i] = *reinterpret_cast<uint32_t *>(wheelAddr + wheelFlagsOffset);
+     }
+     return flags;
+@@ -1315,7 +1395,7 @@
+     if (wheelLoadOffset == 0) return values;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         values[i] = *reinterpret_cast<float*>(wheelAddr + 0x1BC);
+     }
+     return values;
+@@ -1329,7 +1409,7 @@
+     if (wheelDownforceOffset == 0) return dfs;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         dfs[i] = *reinterpret_cast<float*>(wheelAddr + wheelDownforceOffset);
+     }
+     return dfs;
+@@ -1344,7 +1424,7 @@
+     if (wheelOverheatOffset == 0) return vals;
+ 
+     for (auto i = 0; i < numWheels; i++) {
+-        auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * i);
++        auto wheelAddr = WheelAt(wheelPtr, i);
+         vals[i] = *reinterpret_cast<float*>(wheelAddr + wheelOverheatOffset);
+     }
+     return vals;
+@@ -1354,7 +1434,7 @@
+     if (handlingOffset == 0) return 0;
+ 
+     auto wheelPtr = GetWheelsPtr(handle);
+-    auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+ 
+     return *reinterpret_cast<uint64_t*>(wheelAddr + 0x120);
+ }
+@@ -1365,7 +1445,7 @@
+     if (address == 0) return;
+ 
+     auto wheelPtr = GetWheelsPtr(handle);
+-    auto wheelAddr = *reinterpret_cast<uint64_t*>(wheelPtr + 0x008 * index);
++    auto wheelAddr = WheelAt(wheelPtr, index);
+ 
+     *reinterpret_cast<uint64_t*>(wheelAddr + 0x120) = value;
+ }
+@@ -1379,6 +1459,9 @@
+     std::vector<uint32_t> offs(6);
+ 
+     auto pCVehicleModelInfo = *(uint64_t*)(address + vehicleModelInfoOffset);
++    if (vehicleFlagsOffset == 0 ||
++        !ValidPtr(pCVehicleModelInfo, vehicleFlagsOffset + sizeof(uint32_t) * offs.size()))
++        return offs;
+     for (uint8_t i = 0; i < 6; i++) {
+         offs[i] = *(uint32_t*)(pCVehicleModelInfo + vehicleFlagsOffset + sizeof(uint32_t) * i);
+     }
+@@ -1392,6 +1475,8 @@
+         return 109.0f;
+     
+     auto pCVehicleModelInfo = *(uint64_t*)(address + vehicleModelInfoOffset);
++    if (!ValidPtr(pCVehicleModelInfo, 0x54C + sizeof(float)))
++        return 109.0f;
+     return *(float*)(pCVehicleModelInfo + 0x54C);
+ }
+ 
+diff
+--- a/Gears/Memory/VehicleExtensions.hpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/Memory/VehicleExtensions.hpp	2026-12-12 19:25:35.366114148 +0000
+@@ -17,6 +17,9 @@
+ 
+     static BYTE* GetAddress(Vehicle handle);
+ 
++    // True when Init() located every offset required for safe gearbox control.
++    static bool IsReady();
++
+     // <  1604:  8 gears
+     // >= 1604: 11 gears
+     static uint8_t GearsAvailable();
+diff
+--- a/Gears/Memory/Versions.h	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/Memory/Versions.h	2026-12-12 19:23:58.323476304 +0000
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include <string>
+ #include <vector>
++#include <algorithm>
+ #include "../Util/FileVersion.h"
+ 
+ static std::vector<std::string> GameVersionString = {
+@@ -326,3 +327,67 @@
+     }
+     return map.begin()->second;
+ }
++
++// The newest layout this source has explicit pattern/offset knowledge of (b2802.0).
++// Everything newer (b2824 ... b3725 and beyond) is resolved to this layout and then validated at
++// runtime by the pattern self-test, since the version checks in the code are all ">= threshold".
++constexpr int kNewestKnownVersion = G_VER_1_0_2802_0;
++
++// The newest executable build number explicitly present in ExeVersionMap.
++constexpr int kNewestKnownExeBuild = 2802;
++
++// Decides which G_GameVersion value the pattern/offset code should be keyed on.
++//
++// shvVersion: what ScriptHookV's getGameVersion() reported (can be VER_UNK = -1, or a number
++//             larger than anything in this enum for builds newer than this source).
++// exe:        file version of the running executable ({0, 0} if detection failed).
++// reason:     human readable explanation for the log.
++inline int ResolveEffectiveVersion(int shvVersion, const SVersion& exe, std::string& reason) {
++    const bool exeKnown = exe.Minor != 0;
++
++    // 1. Executable newer than any build this source knows about (this includes b3725).
++    if (exeKnown && exe.Minor > kNewestKnownExeBuild) {
++        const int eff = std::max(shvVersion, kNewestKnownVersion);
++        reason = "EXE build " + std::to_string(exe.Minor) + "." + std::to_string(exe.Build) +
++                 " is newer than the last explicitly supported build (" +
++                 std::to_string(kNewestKnownExeBuild) + "); using the newest known layout";
++        return eff;
++    }
++
++    // 2. Executable version unknown (detection failed): trust SHV, but never fall back to the
++    //    ancient patterns just because SHV answered VER_UNK.
++    if (!exeKnown) {
++        if (shvVersion < 0) {
++            reason = "Neither SHV nor the EXE reported a usable version; using the newest known layout";
++            return kNewestKnownVersion;
++        }
++        reason = "EXE version unavailable; using SHV API version";
++        return shvVersion;
++    }
++
++    // 3. Executable inside the known range.
++    std::vector<int> supp = findNextLowest(ExeVersionMap, exe);
++    supp.erase(std::remove_if(supp.begin(), supp.end(), [](int v) { return v < 0; }), supp.end());
++    if (supp.empty()) {
++        reason = "No EXE match in the version table; using SHV API version";
++        return shvVersion < 0 ? kNewestKnownVersion : shvVersion;
++    }
++
++    const int highest = *std::max_element(supp.begin(), supp.end());
++    const int lowest  = *std::min_element(supp.begin(), supp.end());
++
++    if (shvVersion < 0) {
++        reason = "SHV reported an unknown version; using the version matching the EXE";
++        return lowest;
++    }
++    if (shvVersion > highest) {
++        reason = "SHV API version is newer than the EXE table entry; using SHV API version";
++        return shvVersion;
++    }
++    if (shvVersion < lowest) {
++        reason = "SHV API reported a lower version than the actual EXE; using the EXE version";
++        return lowest;
++    }
++    reason = "SHV API version matches the EXE";
++    return shvVersion;
++}
+diff
+--- a/Gears/ScriptNPC.cpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/ScriptNPC.cpp	2026-12-12 19:26:06.463346173 +0000
+@@ -19,6 +19,8 @@
+ #include <fmt/format.h>
+ #include <set>
+ 
++extern bool g_gameSupported; // defined in script.cpp
++
+ using VExt = VehicleExtensions;
+ 
+ class NPCVehicle;
+@@ -412,7 +414,10 @@
+ void NPCMain() {
+     __try {
+         while (true) {
+-            update_npc();
++            // g_gameSupported is decided by ScriptInit() on the main script thread; until then
++            // (or when the build isn't supported) don't touch vehicle memory from this thread.
++            if (g_gameSupported)
++                update_npc();
+             WAIT(0);
+         }
+     }
+diff
+--- a/Gears/Util/FileVersion.cpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/Util/FileVersion.cpp	2026-12-12 19:22:57.447394293 +0000
+@@ -15,13 +15,14 @@
+     return a.Minor == b.Minor && a.Build == b.Build;
+ }
+ 
++bool operator<(const SVersion& a, const SVersion& b) {
++    if (a.Minor != b.Minor)
++        return a.Minor < b.Minor;
++    return a.Build < b.Build;
++}
++
+ bool operator<=(const SVersion& a, const SVersion& b) {
+-    if (a.Minor <= b.Minor && a.Build <= b.Build)
+-        return true;
+-    if (a.Minor == b.Minor)
+-        if (a.Build <= b.Build)
+-            return true;
+-    return false;
++    return !(b < a);
+ }
+ 
+ SVersion getExeVersion(const std::string & exe) {
+diff
+--- a/Gears/Util/FileVersion.h	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/Util/FileVersion.h	2026-12-12 19:22:57.447469332 +0000
+@@ -8,6 +8,8 @@
+ 
+ bool operator==(const SVersion& a, const SVersion& b);
+ 
++bool operator<(const SVersion& a, const SVersion& b);
++
+ bool operator<=(const SVersion& a, const SVersion& b);
+ 
+ SVersion getExeVersion(const std::string& exe);
+diff
+--- a/Gears/main.cpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/main.cpp	2026-12-12 19:23:58.324044781 +0000
+@@ -23,50 +23,31 @@
+ namespace fs = std::filesystem;
+ 
+ void resolveVersion() {
+-    int shvVersion = getGameVersion();
++    const int shvVersion = getGameVersion();
+ 
+     logger.Write(INFO, "SHV API Game version: %s (%d)", eGameVersionToString(shvVersion).c_str(), shvVersion);
+     // Also prints the other stuff, annoyingly.
+-    SVersion exeVersion = getExeInfo();
++    const SVersion exeVersion = getExeInfo();
+ 
+-    if (shvVersion < G_VER_1_0_1604_0_STEAM) {
++    if (shvVersion >= 0 && shvVersion < G_VER_1_0_1604_0_STEAM) {
+         logger.Write(WARN, "Outdated game version! Update your game.");
+     }
+ 
+-    // Version we *explicitly* support
+-    std::vector<int> exeVersionsSupp = findNextLowest(ExeVersionMap, exeVersion);
+-    if (exeVersionsSupp.empty() || exeVersionsSupp.size() == 1 && exeVersionsSupp[0] == -1) {
+-        logger.Write(ERROR, "Failed to find a corresponding game version.");
+-        logger.Write(WARN, "    Using SHV API version [%s] (%d)", eGameVersionToString(shvVersion).c_str(), shvVersion);
+-        MemoryPatcher::SetPatterns(shvVersion);
+-        VehicleExtensions::SetVersion(shvVersion);
+-        return;
+-    }
++    std::string reason;
++    const int effective = ResolveEffectiveVersion(shvVersion, exeVersion, reason);
+ 
+-    int highestSupportedVersion = *std::max_element(std::begin(exeVersionsSupp), std::end(exeVersionsSupp));
+-    if (shvVersion > highestSupportedVersion) {
+-        logger.Write(WARN, "Game newer than last supported version");
+-        logger.Write(WARN, "    You might experience instabilities or crashes");
+-        logger.Write(WARN, "    Using SHV API version [%s] (%d)", eGameVersionToString(shvVersion).c_str(), shvVersion);
+-        MemoryPatcher::SetPatterns(shvVersion);
+-        VehicleExtensions::SetVersion(shvVersion);
+-        return;
++    if (exeVersion.Minor > kNewestKnownExeBuild) {
++        logger.Write(WARN, "Game build %d.%d is newer than the last explicitly supported build (%d).",
++                     exeVersion.Minor, exeVersion.Build, kNewestKnownExeBuild);
++        logger.Write(WARN, "    Patterns/offsets are located by signature and validated at startup.");
++        logger.Write(WARN, "    Features whose signature is not found are disabled instead of crashing.");
+     }
+ 
+-    int lowestSupportedVersion = *std::min_element(std::begin(exeVersionsSupp), std::end(exeVersionsSupp));
+-    if (shvVersion < lowestSupportedVersion) {
+-        logger.Write(WARN, "SHV API reported lower version than actual EXE version.");
+-        logger.Write(WARN, "    EXE version     [%s] (%d)", eGameVersionToString(lowestSupportedVersion).c_str(), lowestSupportedVersion);
+-        logger.Write(WARN, "    SHV API version [%s] (%d)", eGameVersionToString(shvVersion).c_str(), shvVersion);
+-        logger.Write(WARN, "    Using EXE version, or highest supported version [%s] (%d)", eGameVersionToString(lowestSupportedVersion).c_str(), lowestSupportedVersion);
+-        MemoryPatcher::SetPatterns(lowestSupportedVersion);
+-        VehicleExtensions::SetVersion(lowestSupportedVersion);
+-        return;
+-    }
++    logger.Write(INFO, "Version resolution: %s", reason.c_str());
++    logger.Write(INFO, "Using offsets based on version [%s] (%d)", eGameVersionToString(effective).c_str(), effective);
+ 
+-    logger.Write(INFO, "Using offsets based on SHV API version [%s] (%d)", eGameVersionToString(shvVersion).c_str(), shvVersion);
+-    MemoryPatcher::SetPatterns(shvVersion);
+-    VehicleExtensions::SetVersion(shvVersion);
++    MemoryPatcher::SetPatterns(effective);
++    VehicleExtensions::SetVersion(effective);
+ }
+ 
+ void InitializePaths(HMODULE hInstance) {
+diff
+--- a/Gears/script.cpp	2025-01-10 20:55:29.000000000 +0000
++++ b/Gears/script.cpp	2026-12-12 19:26:06.464126050 +0000
+@@ -2752,6 +2752,9 @@
+     }
+ }
+ 
++// Set by ScriptInit(): true when the signatures/offsets needed for safe gearbox control were located.
++bool g_gameSupported = false;
++
+ void ScriptInit() {
+     std::string absoluteModPath = Paths::GetModPath();
+     std::string settingsGeneralFile = absoluteModPath + "\\settings_general.ini";
+@@ -2781,6 +2784,17 @@
+         MemoryPatcher::Error = true;
+     }
+ 
++    // The gearbox can't be script-driven safely if the vehicle offsets or the gearbox patches are
++    // unavailable (typically right after a game update). Run in a harmless idle mode instead of
++    // reading/writing against a guessed layout.
++    g_gameSupported = VExt::IsReady() && MemoryPatcher::TestGearbox();
++    if (!g_gameSupported) {
++        MemoryPatcher::Error = true;
++        g_settings.MTOptions.Enable = false;
++        logger.Write(ERROR, "This game build isn't supported by the located signatures. "
++                            "Manual Transmission is disabled. See the errors above for the missing components.");
++    }
++
+     setupCompatibility();
+ 
+     initWheel();
+@@ -2793,7 +2807,26 @@
+     StartUDPTelemetry();
+ }
+ 
++// Minimal loop for unsupported game builds: no vehicle memory access, no patches, no input hooks.
++void ScriptTickUnsupported() {
++    const uint64_t start = GetTickCount64();
++    bool notified = false;
++    while (true) {
++        if (!notified && GetTickCount64() > start + 10000) {
++            UI::Notify(ERROR, "Manual Transmission is disabled: unsupported game build. See Gears.log.");
++            notified = true;
++        }
++        update_player();
++        update_update_notification();
++        WAIT(0);
++    }
++}
++
+ void ScriptTick() {
++    if (!g_gameSupported) {
++        ScriptTickUnsupported();
++        return;
++    }
+     while (true) {
+         update_player();
+         update_vehicle();

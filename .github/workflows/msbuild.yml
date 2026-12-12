@@ -1,0 +1,62 @@
+name: Build Gears.asi (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out project
+        uses: actions/checkout@v4
+
+      - name: Download third-party source dependencies
+        shell: pwsh
+        run: |
+          $deps = @(
+            @{ Path = "thirdparty/MiniPID"; Url = "https://github.com/tekdemo/MiniPID.git" },
+            @{ Path = "thirdparty/simpleini"; Url = "https://github.com/brofield/simpleini.git" },
+            @{ Path = "thirdparty/GTAVMenuBase"; Url = "https://github.com/E66666666/GTAVMenuBase.git" },
+            @{ Path = "thirdparty/GTAVDashHook"; Url = "https://github.com/E66666666/GTAVDashHook.git" },
+            @{ Path = "thirdparty/yaml-cpp"; Url = "https://github.com/jbeder/yaml-cpp.git" },
+            @{ Path = "thirdparty/fmt"; Url = "https://github.com/fmtlib/fmt.git" }
+          )
+          foreach ($dep in $deps) {
+            if (!(Test-Path (Join-Path $dep.Path ".git"))) {
+              git clone --depth 1 $dep.Url $dep.Path
+              if ($LASTEXITCODE -ne 0) { throw "Failed to download $($dep.Path)" }
+            }
+          }
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Release x64
+        shell: pwsh
+        run: |
+          msbuild .\Gears.sln /m /p:Configuration=Release /p:Platform=x64 /p:PostBuildEventUseInBuild=false
+          if (!(Test-Path .\Gears\bin\Gears.asi)) {
+            throw "Build finished but Gears\bin\Gears.asi was not produced."
+          }
+
+      - name: Prepare install package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force .\release\ManualTransmission | Out-Null
+          Copy-Item .\Gears\bin\Gears.asi .\release\Gears.asi
+          Copy-Item .\stage\ManualTransmission\* .\release\ManualTransmission -Recurse -Force
+          Copy-Item .\README-BUILD-AR.md .\release\README-BUILD-AR.txt
+          Compress-Archive -Path .\release\* -DestinationPath .\Gears-b3725-build.zip -Force
+
+      - name: Upload Gears.asi package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gears-b3725-build
+          path: .\Gears-b3725-build.zip
+          if-no-files-found: error
+          retention-days: 14

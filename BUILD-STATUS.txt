@@ -1,0 +1,8 @@
+BUILD STATUS
+============
+Project archive: extracted successfully (RAR5 via libarchive).
+Patch: all 13 file diffs in b3725-hardening.patch are already present in the supplied source tree.
+Verification: `patch -R -p1 --dry-run` passed for all 13 patch targets. One explicit <cstdlib> include was added afterward to declare std::strtoul.
+Project file: Gears/Gears.vcxproj parsed as valid XML.
+Build workflow: added .github/workflows/msbuild.yml for Windows Release x64, with explicit download of the six third-party source dependencies and artifact packaging.
+Not performed: MSVC build, GTA V b3725 runtime launch, or in-game memory-signature validation. No final Gears.asi is included in this source ZIP.
