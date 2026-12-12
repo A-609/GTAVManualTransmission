@@ -14,10 +14,8 @@ jobs:
     steps:
       - name: Check out project
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
-     - name: Download third-party source dependencies
+      - name: Download third-party source dependencies
         shell: pwsh
         run: |
           $deps = @(
@@ -31,25 +29,27 @@ jobs:
             }
           }
           if (!(Test-Path "thirdparty/GTAVMenuBase/.git")) {
-            git clone --depth 1 https://github.com/E66666666/GTAVMenuBase.git thirdparty/GTAVMenuBase
+            git clone https://github.com/E66666666/GTAVMenuBase.git thirdparty/GTAVMenuBase
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/GTAVMenuBase" }
+            git -C thirdparty/GTAVMenuBase checkout 1.6.0
           }
           if (!(Test-Path "thirdparty/GTAVDashHook/.git")) {
-            git clone --depth 1 https://github.com/E66666666/GTAVDashHook.git thirdparty/GTAVDashHook
+            git clone https://github.com/E66666666/GTAVDashHook.git thirdparty/GTAVDashHook
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/GTAVDashHook" }
           }
           if (!(Test-Path "thirdparty/yaml-cpp/.git")) {
-            git clone --depth 1 https://github.com/jbeder/yaml-cpp.git thirdparty/yaml-cpp
+            git clone https://github.com/jbeder/yaml-cpp.git thirdparty/yaml-cpp
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/yaml-cpp" }
+            git -C thirdparty/yaml-cpp checkout 0.7.0
           }
           if (!(Test-Path "thirdparty/fmt/.git")) {
-            git clone --depth 1 https://github.com/fmtlib/fmt.git thirdparty/fmt
+            git clone https://github.com/fmtlib/fmt.git thirdparty/fmt
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/fmt" }
+            git -C thirdparty/fmt checkout 9.1.0
           }
 
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
-
       - name: Fix thirdparty compatibility
         shell: pwsh
         run: |
@@ -60,7 +60,6 @@ jobs:
               Set-Content -Path $_.FullName -Value ($prefix + $content) -NoNewline
             }
           }
-
       - name: Build Release x64
         shell: pwsh
         run: |
