@@ -17,7 +17,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Download third-party source dependencies
+     - name: Download third-party source dependencies
         shell: pwsh
         run: |
           $deps = @(
@@ -35,6 +35,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/GTAVMenuBase" }
             git -C thirdparty/GTAVMenuBase checkout 1.6.0
           }
+          if (!(Test-Path "thirdparty/GTAVDashHook/.git")) {
             git clone --depth 1 https://github.com/E66666666/GTAVDashHook.git thirdparty/GTAVDashHook
             if ($LASTEXITCODE -ne 0) { throw "Failed to download thirdparty/GTAVDashHook" }
           }
