@@ -53,13 +53,19 @@ jobs:
       - name: Fix thirdparty compatibility
         shell: pwsh
         run: |
-          $menuCpp = "GTAVManualTransmission\thirdparty\GTAVMenuBase\menu.cpp"
-          if (Test-Path $menuCpp) {
-            (Get-Content $menuCpp -Raw) -replace "PAD::GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING", "HUD::_GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING" | Set-Content $menuCpp -NoNewline
+          Get-ChildItem -Path . -Filter "menu.cpp" -Recurse | ForEach-Object {
+            $content = Get-Content $_.FullName -Raw
+            if ($content -match "GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING") {
+              $content = $content -replace "PAD::GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING", "HUD::_GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING"
+              Set-Content -Path $_.FullName -Value $content -NoNewline
+            }
           }
-          $nodeData = "GTAVManualTransmission\thirdparty\yaml-cpp\src\node_data.cpp"
-          if (Test-Path $nodeData) {
-            (Get-Content $nodeData -Raw) -replace "YAML::detail::node::m_amount", "m_amount" | Set-Content $nodeData -NoNewline
+          Get-ChildItem -Path . -Filter "node_data.cpp" -Recurse | ForEach-Object {
+            $content = Get-Content $_.FullName -Raw
+            if ($content -match "m_amount") {
+              $content = $content -replace "YAML::detail::node::m_amount", "m_amount"
+              Set-Content -Path $_.FullName -Value $content -NoNewline
+            }
           }
       - name: Build Release x64
         shell: pwsh
