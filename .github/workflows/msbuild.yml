@@ -50,7 +50,17 @@ jobs:
 
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
-
+      - name: Fix thirdparty compatibility
+        shell: pwsh
+        run: |
+          $menuCpp = "GTAVManualTransmission\thirdparty\GTAVMenuBase\menu.cpp"
+          if (Test-Path $menuCpp) {
+            (Get-Content $menuCpp -Raw) -replace "PAD::GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING", "HUD::_GET_CONTROL_INSTRUCTIONAL_BUTTONS_STRING" | Set-Content $menuCpp -NoNewline
+          }
+          $nodeData = "GTAVManualTransmission\thirdparty\yaml-cpp\src\node_data.cpp"
+          if (Test-Path $nodeData) {
+            (Get-Content $nodeData -Raw) -replace "YAML::detail::node::m_amount", "m_amount" | Set-Content $nodeData -NoNewline
+          }
       - name: Build Release x64
         shell: pwsh
         run: |
